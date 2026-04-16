@@ -23,10 +23,10 @@ TOTAL_STEPS = 5_000_000
 print(f"Training {MODE}-only, {N_ENVS} envs, {TOTAL_STEPS:,} steps...")
 print("Config: batch=4096, ent_coef=0.0001, log_std=-1.5, action_scale=0.5")
 base_env = DummyVecEnv([make_env(i, MODE) for i in range(N_ENVS)])
-env = VecNormalize(VecMonitor(base_env), norm_obs=True, norm_reward=False, clip_obs=10.0)
+env = VecNormalize(VecMonitor(base_env), norm_obs=False, norm_reward=True, clip_obs=10.0)
 
 eval_base = DummyVecEnv([make_env(100, MODE)])
-eval_env = VecNormalize(VecMonitor(eval_base), norm_obs=True, norm_reward=False, clip_obs=10.0)
+eval_env = VecNormalize(VecMonitor(eval_base), norm_obs=False, norm_reward=True, clip_obs=10.0)
 
 model = PPO(
     "MlpPolicy",
@@ -42,7 +42,7 @@ model = PPO(
     verbose=1,
     device="cpu",
     policy_kwargs=dict(
-        log_std_init=-1.5,  # std≈0.22, larger exploration for jump discovery
+        log_std_init=-1.0,  # std≈0.37, need more exploration for sparse jump reward
         net_arch=dict(pi=[256, 256], vf=[256, 256]),
     ),
 )
@@ -67,9 +67,7 @@ for ep in range(10):
     obs, _ = eval_raw.reset(seed=100+ep)
     total_r = 0.0
     for step in range(2000):
-        obs_norm = (obs - env.obs_rms.mean) / np.sqrt(env.obs_rms.var + 1e-8)
-        obs_norm = np.clip(obs_norm, -10.0, 10.0)
-        action, _ = model.predict(obs_norm.astype(np.float32), deterministic=True)
+        action, _ = model.predict(obs.astype(np.float32), deterministic=True)
         obs, r, term, trunc, info = eval_raw.step(action)
         total_r += r
         if term or trunc: break
