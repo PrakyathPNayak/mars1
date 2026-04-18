@@ -792,7 +792,7 @@ class MiniCheetahEnv(gym.Env):
         # Action magnitude penalty (r_action_mag) keeps corrections small
         # unless they clearly improve tracking/stability. Residual RL approach.
         if self.command_mode == "walk":
-            action_scaled = action * 0.30  # v31s8b: reduced from 0.5→0.30 — shared policy overshoot
+            action_scaled = action * 0.5  # v28: more authority for speed modulation (was 0.3)
         elif self.command_mode == "run":
             action_scaled = action * 0.20  # v31s8: reduced from 0.5→0.20 — model fights reference at higher scale
         else:
@@ -950,7 +950,7 @@ class MiniCheetahEnv(gym.Env):
         # penalty makes zero-action unprofitable. Policy must ACTIVELY walk.
         is_run = self.command_mode == "run"
         vx_norm = 2.0 if is_run else 0.5
-        base_amp = 0.38 if is_run else 0.10  # v31s8b: reduced from 0.45→0.40 — overshoot fix
+        base_amp = 0.45 if is_run else 0.10
         vx_scale = min(1.0, abs(vx_cmd) / vx_norm)
         has_lat_yaw = abs(vy_cmd) > 0.05 or abs(wz_cmd) > 0.05
         speed_scale = base_amp * vx_scale
@@ -992,9 +992,11 @@ class MiniCheetahEnv(gym.Env):
         # Right-bigger creates positive wz (empirically verified)
         # v31e: Asymmetric gain — negative wz needs more diff to overcome rear_scale bias
         # v31r: yaw_gain boosted 0.50→0.90 to compensate for reduced hip amplitude.
-        # With hip=0.03, the knee differential is the primary yaw mechanism.
-        # Higher gain gives more differential → preserves yaw authority.
-        yaw_gain = 0.90
+        # v31s6d: Set to 0 — gait oscillation std=0.69 gave 50%+ free yaw reward.
+        # At gain=0.90, zero-action wz_mean=0.36 → r_wz_track=57%. Total free lunch 50%+.
+        # At gain=0, zero-action wz_mean=0.06 → free lunch <10%. Model must learn yaw
+        # through residual actions. Only affects walk episodes with wz_cmd≠0.
+        yaw_gain = 0.0
         yaw_diff = min(0.5, max(-0.5, wz_cmd * yaw_gain))
 
         # v31k: Constant forward command bias at gain=0.15.
@@ -1493,7 +1495,7 @@ class MiniCheetahEnv(gym.Env):
             # Instantaneous vy/wz reward let policy oscillate for brief spikes.
             # EMA forces SUSTAINED motion to earn reward.
             sigma_vy_track = max(LATERAL_SIGMA, abs(vy_cmd) * 0.15)  # v31: tighter (was 0.3)
-            sigma_wz_track = max(HEADING_SIGMA, abs(wz_cmd) * 0.15)  # v31: tighter (was 0.3)
+            sigma_wz_track = max(HEADING_SIGMA, abs(wz_cmd) * 0.15)  # v31: tight sigma — wider causes free lunch from reference oscillation
             r_vx_track = math.exp(-(vx - vx_cmd)**2 / TRACKING_SIGMA)
             r_vy_track = math.exp(-(vy_ema_val - vy_cmd)**2 / sigma_vy_track)  # v31: EMA
             r_wz_track = math.exp(-(wz_ema_val - wz_cmd)**2 / sigma_wz_track)  # v31: EMA
@@ -1560,7 +1562,7 @@ class MiniCheetahEnv(gym.Env):
             #          Instantaneous (v31n) → model froze (gait-cycle spikes).
             #          Fast EMA: catches sustained sprints in 2-3 steps, ignores
             #          single-step gait oscillation. Best of both worlds.
-            _OVERSHOOT_DEADZONE = 1.05  # v31s9d: tightened 1.15→1.05 — model stuck at 24% overshoot
+            _OVERSHOOT_DEADZONE = 1.20  # only penalize when >120% of commanded
             vx_fast = self._vx_ema_fast
             vy_fast = self._vy_ema_fast
             if abs(vx_cmd) > 0.05:
@@ -1577,15 +1579,8 @@ class MiniCheetahEnv(gym.Env):
                 # v31s6: wider sigma (0.50→0.80) — model barely runs (vx=0.14).
                 # At σ=0.50, exp(-(0-0.8)²/0.5)=0.28. At σ=0.80, exp(-(0-0.8)²/0.8)=0.45.
                 # More reward for partial achievement → faster learning.
-                # v31s9b: asymmetric tracking — tighter sigma for overshoot
-                _RUN_SIGMA = 0.50
-                _vx_err = vx_ema - vx_cmd
-                if _vx_err > 0 and abs(vx_cmd) > 0.05:
-                    # Overshooting: use tighter sigma (0.20) to strongly penalize
-                    r_vx_track_run = math.exp(-_vx_err**2 / 0.20)
-                else:
-                    # Undershooting or no command: standard sigma
-                    r_vx_track_run = math.exp(-_vx_err**2 / _RUN_SIGMA)
+                _RUN_SIGMA = 0.80
+                r_vx_track_run = math.exp(-(vx_ema - vx_cmd)**2 / _RUN_SIGMA)
                 r_vx_track_run *= vx_cmd_scale
                 r_vx_var = (vx - vx_ema)**2 if abs(vx_cmd) > 0.05 else 0.0
 
@@ -1601,7 +1596,7 @@ class MiniCheetahEnv(gym.Env):
 
                 total = (
                     4.0 * r_vx_track_run     # v31s2: boosted tracking (was 3.0)
-                    + 0.5 * r_vx_lin         # v31s9c: reduced 3.0→0.5 — model overshoots, doesn't need gradient
+                    + 3.0 * r_vx_lin         # v31s2: boosted gradient (was 1.5)
                     + 1.0 * r_vy_track       # lateral tracking
                     + 0.5 * r_vy_lin         # lateral gradient
                     + 1.0 * r_wz_track       # yaw tracking
@@ -1614,18 +1609,17 @@ class MiniCheetahEnv(gym.Env):
                     - 1.5 * r_vy_unwanted    # anti-lateral-drift
                     - 8.0 * r_wz_unwanted    # v31s6: boosted (2→8) — robot spinning in run mode
                     - 0.5 * r_heading_drift  # heading correction
-                    - 10.0 * r_vx_overshoot  # v31s9d: boosted 6→10, deadzone 1.15→1.05 — gap 2.9/step at vx=1.24
+                    - 2.0 * r_vx_overshoot   # speed cap
                     - 1.5 * r_vy_overshoot   # lateral overshoot
                     - 2.0 * r_vx_var         # v31m: velocity smoothness
                     - 5.0 * r_stall          # v31s2: anti-stall penalty
-                    - 0.3 * r_action_mag     # v31s9: action magnitude penalty (lighter than walk's 0.5)
                 )
                 scaled_components = {
                     "r_vx_track": 4.0 * r_vx_track_run,
                     "r_vy_track": 1.0 * r_vy_track,
                     "r_vy_lin": 0.5 * r_vy_lin,
                     "r_wz_track": 1.0 * r_wz_track,
-                    "r_vx_lin": 0.5 * r_vx_lin,
+                    "r_vx_lin": 3.0 * r_vx_lin,
                     "r_gait": 0.5 * r_gait,
                     "r_orientation": -0.8 * r_orientation,
                     "r_ang_vel_xy": -0.2 * r_ang_vel_xy,
@@ -1635,11 +1629,10 @@ class MiniCheetahEnv(gym.Env):
                     "r_vy_unwanted": -1.5 * r_vy_unwanted,
                     "r_wz_unwanted": -8.0 * r_wz_unwanted,
                     "r_heading_drift": -0.5 * r_heading_drift,
-                    "r_vx_overshoot": -10.0 * r_vx_overshoot,
+                    "r_vx_overshoot": -2.0 * r_vx_overshoot,
                     "r_vy_overshoot": -1.5 * r_vy_overshoot,
                     "r_vx_var": -2.0 * r_vx_var,
                     "r_stall": -5.0 * r_stall,
-                    "r_action_mag": -0.3 * r_action_mag,
                     "r_vx_ema": vx_ema,
                     "r_total": total,
                 }
@@ -1702,9 +1695,6 @@ class MiniCheetahEnv(gym.Env):
                 # At zero action: effort_penalty ≈ -4.0, tracking ≈ +3.5 → net ≈ -0.5
                 # At active walk: effort_penalty ≈ 0.0, tracking ≈ 8.0 → net ≈ 13.0
                 action_norm_sq = float(np.sum(action**2))
-                # v31s8b: Direct action magnitude penalty — prevents shared-policy
-                # spillover from run mode amplifying walk actions
-                r_action_mag = action_norm_sq
                 cmd_mag = abs(vx_cmd) + abs(vy_cmd) + abs(wz_cmd)
                 # Only penalize inaction when velocity is commanded (not crouch)
                 r_effort = math.exp(-action_norm_sq / 0.5) if cmd_mag > 0.05 else 0.0
@@ -1713,40 +1703,36 @@ class MiniCheetahEnv(gym.Env):
                     + 3.0 * r_vx_lin         # monotonic forward gradient
                     + 3.0 * r_vy_track       # EMA-based lateral tracking
                     + 2.0 * r_vy_lin         # monotonic lateral gradient
-                    + 6.0 * r_wz_track       # v31s6c: boosted (4→6) — yaw collapsed under run training
-                    + 3.0 * r_wz_lin         # v31s6c: boosted (2→3) — sustain yaw gradient
+                    + 10.0 * r_wz_track      # v31s6d: boosted (6→10) — yaw 95%→66% gradient imbalance vs vx (11/step vs 5.5)
+                    + 5.0 * r_wz_lin         # v31s6d: boosted (3→5) — sustain yaw gradient
                     + 2.0 * r_height_walk    # height tracking (crouch)
                     + 0.5 * r_gait           # gait quality
-                    - 0.5 * r_orientation    # v31s9: boosted 0.1→0.5 — walk pitch cascade prevention
-                    - 0.3 * r_ang_vel_xy     # v31s9: NEW — dampen pitch/roll oscillation
-                    - 0.05 * r_smooth        # v31s9: boosted 0.02→0.05 — slow action changes
+                    - 0.1 * r_orientation    # prevent flipping only
+                    - 0.02 * r_smooth        # action smoothness
                     - 2.0 * r_vx_overshoot   # prevent sprinting past target
                     - 1.5 * r_vy_overshoot   # prevent lateral overshoot
                     - 3.0 * r_vx_unwanted    # v31s3: boosted from 1.0 — pure lat/yaw had vx=+0.15 drift
                     - 0.5 * r_vy_unwanted    # gentle: penalize lateral drift
                     - 12.0 * r_wz_unwanted   # v31s5: boosted (8→12) to fix wz=0.3 drift in fwd walk
                     - 2.5 * r_effort         # penalize inaction (offsets reference free lunch)
-                    - 0.5 * r_action_mag     # v31s8b: prevent run-mode magnitude spillover
                 )
                 scaled_components = {
                     "r_vx_track": 8.0 * r_vx_track_walk,
                     "r_vx_lin": 3.0 * r_vx_lin,
                     "r_vy_track": 3.0 * r_vy_track,
                     "r_vy_lin": 2.0 * r_vy_lin,
-                    "r_wz_track": 6.0 * r_wz_track,
-                    "r_wz_lin": 3.0 * r_wz_lin,
+                    "r_wz_track": 10.0 * r_wz_track,
+                    "r_wz_lin": 5.0 * r_wz_lin,
                     "r_height_walk": 2.0 * r_height_walk,
                     "r_gait": 0.5 * r_gait,
-                    "r_orientation": -0.5 * r_orientation,
-                    "r_ang_vel_xy": -0.3 * r_ang_vel_xy,
-                    "r_smooth": -0.05 * r_smooth,
+                    "r_orientation": -0.1 * r_orientation,
+                    "r_smooth": -0.02 * r_smooth,
                     "r_vx_overshoot": -2.0 * r_vx_overshoot,
                     "r_vy_overshoot": -1.5 * r_vy_overshoot,
                     "r_vx_unwanted": -3.0 * r_vx_unwanted,
                     "r_vy_unwanted": -0.5 * r_vy_unwanted,
                     "r_wz_unwanted": -12.0 * r_wz_unwanted,
                     "r_effort": -2.5 * r_effort,
-                    "r_action_mag": -0.5 * r_action_mag,
                     "r_total": total,
                 }
         elif mode == "jump":
@@ -2046,12 +2032,12 @@ class MiniCheetahEnv(gym.Env):
                 height = float(rng.uniform(0.15, HEIGHT_MAX))  # normal walking
             self._start_height_ramp(height)
         elif mode == "run":
-            # v31s8b: Cap at 1.2 — reference trajectory unstable above this
-            # Zero-action at 1.5 falls in 139 steps with wild pitch oscillation
+            # v31s6: model barely does 0.14 m/s run. Lower targets to build gait first.
+            # 60% achievable [0.3,0.8], 40% stretch [0.8,1.5]
             if rng.random() < 0.6:
                 vx = float(rng.uniform(0.3, 0.8))
             else:
-                vx = float(rng.uniform(0.8, 1.2))
+                vx = float(rng.uniform(0.8, 1.5))
             vy = float(rng.uniform(-0.5, 0.5))
             wz = float(rng.uniform(-0.5, 0.5))
             # Run height is more restricted (can't run fully crouched)
