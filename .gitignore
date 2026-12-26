@@ -45,3 +45,16 @@ key.txt
 # Office / report lock files
 .~lock.*#
 ~$*
+
+# Papers / PDFs
+*.pdf
+
+# Model checkpoints & binaries
+*.pt
+*.pth
+*.ckpt
+*.exe
+
+# Environment files / secrets
+.env
+.env.*
